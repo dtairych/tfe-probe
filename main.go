@@ -1,25 +1,47 @@
 // Package main implements the ephemeral probe agent binary.
 //
-// This binary is downloaded by cloud VMs at boot via bootstrap user-data scripts.
-// It registers with the control plane, pulls measurement tasks, executes ICMP
-// pings, pushes results back, and self-terminates after --max-lifetime.
+// Supports two modes:
 //
-// Lifecycle:
+//   - pull (default, production): Probe registers with control plane, polls for
+//     tasks, executes ICMP pings, pushes results back. Requires reachable
+//     control plane URL.
+//
+//   - push (dev/test): Probe starts an HTTPS server on port 443. The control
+//     plane pushes tasks to the probe's public IP. No outbound connectivity to
+//     the control plane is required — only inbound HTTPS from the deployer.
+//
+// Lifecycle (pull mode):
 //  1. Register with control plane (POST /api/v1/probes/register)
 //  2. Pull measurement tasks (GET /api/v1/probes/:probe_id/tasks)
 //  3. Execute ICMP ping for each task
 //  4. Push results (POST /api/v1/probes/:probe_id/results)
 //  5. Self-terminate after max-lifetime or when no tasks remain
+//
+// Lifecycle (push mode):
+//  1. Generate self-signed TLS cert
+//  2. Listen on :443 with Bearer token auth
+//  3. Accept POST /api/v1/tasks — execute pings, return results inline
+//  4. Respond to GET /api/v1/health
+//  5. Self-terminate after max-lifetime
 package main
 
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -33,13 +55,20 @@ import (
 func main() {
 	probeID := flag.String("probe-id", "", "Probe UUID assigned at creation")
 	probeToken := flag.String("probe-token", "", "Probe authentication token")
-	controlPlaneURL := flag.String("control-plane-url", "", "Control plane base URL")
+	controlPlaneURL := flag.String("control-plane-url", "", "Control plane base URL (pull mode only)")
 	maxLifetime := flag.Duration("max-lifetime", 2*time.Hour, "Maximum probe runtime before self-termination")
-	pollInterval := flag.Duration("poll-interval", 30*time.Second, "Interval between task polls")
+	pollInterval := flag.Duration("poll-interval", 30*time.Second, "Interval between task polls (pull mode only)")
+	mode := flag.String("mode", "pull", "Operating mode: pull (default, production) or push (dev/test)")
+	listenAddr := flag.String("listen-addr", ":443", "Listen address for push mode HTTPS server")
 	flag.Parse()
 
-	if *probeID == "" || *probeToken == "" || *controlPlaneURL == "" {
-		fmt.Fprintf(os.Stderr, "probe-agent: --probe-id, --probe-token, and --control-plane-url are required\n")
+	if *probeID == "" || *probeToken == "" {
+		fmt.Fprintf(os.Stderr, "probe-agent: --probe-id and --probe-token are required\n")
+		os.Exit(1)
+	}
+
+	if *mode == "pull" && *controlPlaneURL == "" {
+		fmt.Fprintf(os.Stderr, "probe-agent: --control-plane-url is required in pull mode\n")
 		os.Exit(1)
 	}
 
@@ -48,7 +77,7 @@ func main() {
 
 	logger.Info("probe-agent starting",
 		"probe_id", *probeID,
-		"control_plane_url", *controlPlaneURL,
+		"mode", *mode,
 		"max_lifetime", maxLifetime.String(),
 	)
 
@@ -64,23 +93,174 @@ func main() {
 		cancel()
 	}()
 
+	switch *mode {
+	case "push":
+		runPushMode(ctx, *probeID, *probeToken, *listenAddr, logger)
+	case "pull":
+		runPullMode(ctx, *probeID, *probeToken, *controlPlaneURL, *pollInterval, logger)
+	default:
+		fmt.Fprintf(os.Stderr, "probe-agent: unknown mode %q (must be pull or push)\n", *mode)
+		os.Exit(1)
+	}
+}
+
+// --- Push mode: HTTPS server ---
+
+func runPushMode(ctx context.Context, probeID, probeToken, listenAddr string, logger *slog.Logger) {
+	tlsCert, err := generateSelfSignedCert()
+	if err != nil {
+		logger.Error("failed to generate TLS cert", "error", err)
+		os.Exit(1)
+	}
+
+	mux := http.NewServeMux()
+
+	// Health endpoint — no auth required.
+	mux.HandleFunc("/api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{
+			"status":   "healthy",
+			"probe_id": probeID,
+			"mode":     "push",
+		})
+	})
+
+	// Task execution endpoint — requires Bearer token.
+	mux.HandleFunc("/api/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		// Validate Bearer token.
+		auth := r.Header.Get("Authorization")
+		if auth == "" || !strings.HasPrefix(auth, "Bearer ") {
+			http.Error(w, "missing or invalid Authorization header", http.StatusUnauthorized)
+			return
+		}
+		if strings.TrimPrefix(auth, "Bearer ") != probeToken {
+			http.Error(w, "invalid token", http.StatusForbidden)
+			return
+		}
+
+		var req struct {
+			Tasks []measurementTask `json:"tasks"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid request body", http.StatusBadRequest)
+			return
+		}
+
+		logger.Info("push mode: received tasks", "count", len(req.Tasks))
+
+		results := executeTasks(ctx, req.Tasks, logger)
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"probe_id": probeID,
+			"results":  results,
+		})
+	})
+
+	srv := &http.Server{
+		Addr:    listenAddr,
+		Handler: mux,
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{tlsCert},
+			MinVersion:   tls.VersionTLS12,
+		},
+	}
+
+	// Graceful shutdown on context cancel.
+	go func() {
+		<-ctx.Done()
+		logger.Info("push mode: shutting down server")
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		srv.Shutdown(shutdownCtx)
+	}()
+
+	logger.Info("push mode: starting HTTPS server",
+		"listen_addr", listenAddr,
+		"probe_id", probeID,
+	)
+
+	if err := srv.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
+		logger.Error("push mode: server error", "error", err)
+		os.Exit(1)
+	}
+
+	logger.Info("push mode: server stopped")
+}
+
+// generateSelfSignedCert creates an ephemeral self-signed TLS certificate.
+// Valid for the probe's max lifetime. No CA needed — the control plane client
+// skips verification for push-mode probes (dev/test only).
+func generateSelfSignedCert() (tls.Certificate, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("generating key: %w", err)
+	}
+
+	serialNumber, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("generating serial: %w", err)
+	}
+
+	template := x509.Certificate{
+		SerialNumber: serialNumber,
+		Subject: pkix.Name{
+			Organization: []string{"FTE Probe Agent"},
+			CommonName:   "probe-agent",
+		},
+		NotBefore:             time.Now().Add(-1 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		// Accept connections to any IP — the probe's public IP isn't known at cert gen time.
+		IPAddresses: []net.IP{net.IPv4zero, net.IPv6zero},
+	}
+
+	certDER, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("creating certificate: %w", err)
+	}
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("marshaling key: %w", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	return tls.X509KeyPair(certPEM, keyPEM)
+}
+
+// --- Pull mode: original behavior ---
+
+func runPullMode(ctx context.Context, probeID, probeToken, controlPlaneURL string, pollInterval time.Duration, logger *slog.Logger) {
 	client := &http.Client{Timeout: 30 * time.Second}
-	baseURL := strings.TrimRight(*controlPlaneURL, "/")
+	baseURL := strings.TrimRight(controlPlaneURL, "/")
+
+	logger.Info("pull mode: registering",
+		"probe_id", probeID,
+		"control_plane_url", controlPlaneURL,
+	)
 
 	// Step 1: Register with control plane.
-	if err := register(ctx, client, baseURL, *probeID, *probeToken, logger); err != nil {
+	if err := register(ctx, client, baseURL, probeID, probeToken, logger); err != nil {
 		logger.Error("registration failed", "error", err)
 		os.Exit(1)
 	}
 
 	// Step 2-4: Poll for tasks, execute, push results.
-	ticker := time.NewTicker(*pollInterval)
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
-	// Run immediately, then on ticker.
 	consecutiveEmpty := 0
 	for {
-		tasks, err := pullTasks(ctx, client, baseURL, *probeID, logger)
+		tasks, err := pullTasks(ctx, client, baseURL, probeID, logger)
 		if err != nil {
 			logger.Warn("task pull failed", "error", err)
 		}
@@ -88,12 +268,11 @@ func main() {
 		if len(tasks) > 0 {
 			consecutiveEmpty = 0
 			results := executeTasks(ctx, tasks, logger)
-			if err := pushResults(ctx, client, baseURL, *probeID, results, logger); err != nil {
+			if err := pushResults(ctx, client, baseURL, probeID, results, logger); err != nil {
 				logger.Warn("result push failed", "error", err)
 			}
 		} else {
 			consecutiveEmpty++
-			// After 5 consecutive empty polls, terminate — no more work.
 			if consecutiveEmpty >= 5 {
 				logger.Info("no tasks after 5 polls — self-terminating")
 				return
